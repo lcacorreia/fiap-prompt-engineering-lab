@@ -18,7 +18,8 @@ Ferramentas:
   consultar_cliente         -> customers (/customers/search, /customers/{id}/context)
   consultar_pedido          -> orders (/orders/{id}, /orders/{id}/shipment) + devoluções do cliente
   consultar_reembolso       -> refunds (/refunds/{id})
-  criar_cupom               -> customers + orders + devoluções/reembolsos -> cupom gravado em data/cupons.json
+  criar_cupom               -> customers + orders + devoluções/reembolsos -> cupom gravado em data/cupons.json;
+                               approvals, support/cases e interactions (grupo 02)
 
 Teste no terminal (sem LLM):
     python tools.py buscar_base_conhecimento '{"pergunta": "Quantos dias tenho para devolver?"}'
@@ -26,8 +27,8 @@ Teste no terminal (sem LLM):
     python tools.py criar_cupom '{"order_id": "ORD-2026-10005", "email": "marina.oliveira@example.com", "motivo": "atraso na entrega", "percentual": 10}'
 """
 
+import hashlib
 import json
-import secrets
 import sys
 import uuid
 from datetime import date, timedelta
@@ -121,8 +122,11 @@ def consultar_pedido(order_id: str, email: str | None = None) -> dict:
     checar(dono.get("email", "").lower() == email.strip().lower(),
            "Este pedido não pertence ao e-mail informado.", regra="dono do pedido")
 
+    resumo_pedido = {k: pedido.get(k) for k in ("id", "status", "created_at", "total", "currency", "items")}
+    resumo_pedido["status"] = _situacao(pedido.get("status"))
+    resumo_pedido["created_at"] = _data_br(pedido.get("created_at"))
     return {
-        "pedido": {k: pedido.get(k) for k in ("id", "status", "created_at", "total", "currency", "items")},
+        "pedido": resumo_pedido,
         "envio": _resumo_envio(envio),
         "devolucoes": [{k: d.get(k) for k in ("return_id", "status", "sku", "protocol")} for d in devolucoes],
     }
@@ -146,16 +150,58 @@ def _dias_uteis(inicio: date, fim: date) -> int:
 
 
 def _atraso(envio: dict | None) -> int:
-    """Dias úteis entre a previsão de entrega e a data de referência (0 se entregue ou sem envio)."""
-    if not envio or envio.get("status") == "delivered" or not envio.get("estimated_delivery"):
+    """Dias úteis entre a previsão de entrega e a data de referência (0 se entregue, cancelado ou sem envio)."""
+    if not envio or envio.get("status") in ("delivered", "cancelled") or not envio.get("estimated_delivery"):
         return 0
     return _dias_uteis(date.fromisoformat(str(envio["estimated_delivery"])[:10]), DATA_REFERENCIA)
+
+
+# [Grupo 02] O que vai para o LLM sai em português: status traduzido e datas dd/mm/aaaa. Assim a resposta
+# ao cliente não repete código interno ("awaiting_pickup") nem data ISO ("2026-08-17").
+SITUACOES = {
+    "pending": "aguardando pagamento",
+    "confirmed": "confirmado, ainda não despachado",
+    "processing": "em separação",
+    "shipped": "enviado",
+    "in_transit": "em trânsito",
+    "awaiting_pickup": "aguardando coleta pela transportadora",
+    "out_for_delivery": "saiu para entrega",
+    "delayed": "atrasado",
+    "delivered": "entregue",
+    "cancelled": "cancelado",
+    "lost": "extraviado",
+    "returned": "devolvido",
+}
+
+
+def _situacao(status: str | None) -> str | None:
+    return SITUACOES.get(status or "", status)
+
+
+def _data_br(valor) -> str | None:
+    """'2026-08-17' -> '17/08/2026'; '2026-09-01T14:40:00Z' -> '01/09/2026 14:40'."""
+    if not valor:
+        return valor
+    texto = str(valor)
+    try:
+        dia = date.fromisoformat(texto[:10]).strftime("%d/%m/%Y")
+    except ValueError:
+        return texto
+    hora = texto[11:16] if len(texto) >= 16 and texto[10] in "T " else ""
+    return f"{dia} {hora}".strip()
+
+
+def _dias_texto(n: int) -> str:
+    return "1 dia útil" if n == 1 else f"{n} dias úteis"
 
 
 def _resumo_envio(envio: dict | None) -> dict | None:
     if not envio:
         return None
     resumo = {k: envio.get(k) for k in ("status", "carrier", "tracking_code", "estimated_delivery", "last_update")}
+    resumo["status"] = _situacao(envio.get("status"))
+    resumo["estimated_delivery"] = _data_br(envio.get("estimated_delivery"))
+    resumo["last_update"] = _data_br(envio.get("last_update"))
     resumo["dias_uteis_de_atraso"] = _atraso(envio)
     return resumo
 
@@ -194,11 +240,77 @@ def cupons_emitidos(order_id: str | None = None) -> list[dict]:
     return [c for c in cupons if order_id is None or c["order_id"] == order_id]
 
 
+def _reais(valor: float) -> str:
+    return "R$ " + f"{valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _pct(percentual: float) -> str:
+    return f"{percentual:.1f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
+
+
+def _chave(tipo: str, order_id: str) -> str:
+    """Idempotency-Key fixa por pedido, a mesma do workflow do Dify: cada pedido tem uma só aprovação e um só
+    caso de suporte, seja qual for o agente que atendeu."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"grupo-02-{tipo}-{order_id}"))
+
+
+def _codigo_cupom(order_id: str) -> str:
+    """Código derivado do pedido, o mesmo do Dify: o mesmo pedido dá sempre o mesmo código."""
+    return "QC-" + hashlib.sha1(f"grupo-02-{order_id}".encode()).hexdigest()[:8].upper()
+
+
+def _emitir(pedido: dict, cliente: dict, motivo: str, percentual: float, valor: float, notificar: bool,
+            approval_id: str | None = None) -> dict:
+    validade_dias = 30
+    cupom = {
+        "codigo": _codigo_cupom(pedido["id"]),
+        "order_id": pedido["id"],
+        "customer_id": cliente["id"],
+        "percentual": percentual,
+        "motivo": motivo,
+        "valido_ate": (date.today() + timedelta(days=validade_dias)).isoformat(),
+        "criado_em": date.today().isoformat(),
+        "valor_estimado": valor,
+        "analista_notificado": notificar,
+    }
+    if approval_id:
+        cupom["approval_id"] = approval_id
+    _gravar_cupom(cupom)
+    return cupom
+
+
+def _auditar(customer_id: str | None, order_id: str, motivo: str, percentual: float, registro: str) -> str:
+    """[Grupo 02] Grava o resultado do pedido de cupom em POST /interactions. Falha na auditoria não muda
+    a decisão: o resultado volta para o LLM com auditoria = "não gravada"."""
+    pedido_cliente = f"Cupom para o pedido {order_id}: {motivo} (percentual pedido: {_pct(float(percentual or 0))})"
+    try:
+        r = quantum_client.registrar_interacao(customer_id or "desconhecido", pedido_cliente, registro)
+    except (httpx.HTTPError, quantum_client.NaoEncontrado):
+        return "não gravada"
+    return str(r.get("interaction_id") or r.get("id") or "gravada")
+
+
 def criar_cupom(order_id: str, email: str, motivo: str, percentual: float) -> dict:
+    """[Grupo 02] Aplica as regras (_decidir_cupom) e grava o resultado, com ou sem cupom, na auditoria."""
+    contexto: dict = {}
+    try:
+        resultado = _decidir_cupom(order_id, email, motivo, percentual, contexto)
+    except (RegraNegada, quantum_client.NaoEncontrado) as erro:
+        _auditar(contexto.get("customer_id"), order_id, motivo, percentual, f"Nenhum cupom emitido: {erro}")
+        raise
+    registro = resultado["mensagem"]
+    if resultado["status"] == "emitido_notificado":
+        registro += " [faixa de 10% a 25%: revisão do analista]"
+    resultado["auditoria"] = _auditar(contexto.get("customer_id"), order_id, motivo, percentual, registro)
+    return resultado
+
+
+def _decidir_cupom(order_id: str, email: str, motivo: str, percentual: float, contexto: dict) -> dict:
     # Tudo o que a regra pode precisar já vem carregado das APIs:
     pedido = quantum_client.consultar_pedido(order_id.strip().upper())
     cliente = _cliente_por_email(email)
-    contexto = quantum_client.contexto_cliente(cliente["id"])  # returns_last_12_months, open_orders...
+    contexto["customer_id"] = cliente["id"]
+    quantum_client.contexto_cliente(cliente["id"])  # returns_last_12_months, open_orders...
     devolucoes = quantum_client.devolucoes_do_cliente(cliente["id"])  # status "refunded" = já reembolsado
     anteriores = cupons_emitidos(pedido["id"])  # cupons que o agente já deu para este pedido
 
@@ -218,58 +330,111 @@ def criar_cupom(order_id: str, email: str, motivo: str, percentual: float) -> di
     motivo_ok = any(m in motivo.lower() for m in ("atras", "demor", "avari", "quebr", "danific", "faltan", "extravi"))
     checar(motivo_ok, "Cupom de compensação só vale para atraso, avaria ou item faltando.", regra="motivo aceito")
     # 4. Um cupom por pedido.
-    checar(not anteriores, "Este pedido já recebeu um cupom de compensação.", regra="um cupom por pedido")
+    ja_emitido = f" ({anteriores[-1]['codigo']}, {_pct(anteriores[-1]['percentual'])})" if anteriores else ""
+    checar(not anteriores, f"Este pedido já recebeu um cupom de compensação{ja_emitido}.", regra="um cupom por pedido")
     # 5. Pedido já reembolsado não recebe cupom.
     reembolsado = any(d["order_id"] == pedido["id"] and d.get("status") == "refunded" for d in devolucoes)
     checar(not reembolsado, "Este pedido já foi reembolsado.", regra="não reembolsado")
     # 6. Percentual válido.
     checar(0 <= float(percentual) <= 100, "Percentual inválido.", regra="percentual entre 0 e 100")
-    # 7. Extravio (lost ou mais de 10 dias úteis) não vira cupom: vira caso de suporte (reenvio ou reembolso).
+
+    # 7. Extravio (lost ou mais de 10 dias úteis) não vira cupom: abre caso de suporte, e um atendente segue
+    #    com reenvio ou reembolso integral (quantum_damage.md 3.1 e 3.2).
     dias = _atraso(envio)
     extravio = bool(envio) and (envio.get("status") == "lost" or dias > LIMITE_EXTRAVIO)
-    checar(not extravio, "O pedido foi tratado como extravio: o caminho é reenvio ou reembolso integral, "
-           "por um atendente (quantum_damage.md 3.1).", regra="não é extravio")
+    if extravio:
+        porque = ("a transportadora registrou o envio como extraviado" if envio.get("status") == "lost"
+                  else f"são {_dias_texto(dias)} depois da previsão de entrega, mais que o limite de 10")
+        checar(True, "", regra=f"extravio: {porque}; sem cupom, caso de suporte")
+        caso = quantum_client.criar_caso_suporte(
+            cliente["id"],
+            f"Extravio do pedido {pedido['id']}",
+            f"Pedido {pedido['id']}: envio com status {envio.get('status')}, {dias} dias úteis depois da previsão "
+            f"({envio.get('estimated_delivery')}). Política do grupo 02: extravio não gera cupom; seguir com "
+            f"reenvio ou reembolso integral. Motivo informado: {motivo[:300]}",
+            _chave("case", pedido["id"]),
+        )
+        return {
+            "requer_aprovacao": False,
+            "status": "caso_suporte",
+            "caso_suporte": {"case_id": caso.get("case_id"), "protocolo": caso.get("protocol")},
+            "mensagem": (f"O pedido foi tratado como extravio ({porque}), e extravio não gera cupom: o caminho é "
+                         f"reenvio ou reembolso integral. O caso de suporte {caso.get('case_id')} (protocolo "
+                         f"{caso.get('protocol')}) está aberto para um atendente seguir com o cliente."),
+        }
 
     # 8. Percentual: o que o cliente pediu; sem pedido, a tabela por dias úteis de atraso.
     atraso_confirmado = dias >= 1 or (envio or {}).get("status") == "delayed"
     pedido_pct = float(percentual or 0)
     percentual_aprovado = pedido_pct if pedido_pct > 0 else (_percentual_tabela(dias) or (5.0 if atraso_confirmado else 0.0))
-    valor = round(float(pedido.get("total") or 0) * percentual_aprovado / 100, 2)
+    total = float(pedido.get("total") or 0)
+    valor = round(total * percentual_aprovado / 100, 2)
 
-    # 9. Acima de 25% ou sem atraso no sistema: NÃO emite. Abre aprovação humana (POST /approvals).
+    # 9. Sem atraso no sistema e sem percentual pedido: não há o que compensar nem o que o analista aprovar
+    #    (como no workflow do Dify). Explica a previsão e não abre aprovação.
+    if not atraso_confirmado and percentual_aprovado == 0:
+        if envio:
+            explicacao = (f"O pedido {pedido['id']} está dentro do prazo (previsão de entrega "
+                          f"{_data_br(envio.get('estimated_delivery'))}, situação: {_situacao(envio.get('status'))}). "
+                          "Sem atraso, não há cupom de compensação.")
+        else:
+            explicacao = f"O pedido {pedido['id']} ainda não foi enviado, então não há atraso de entrega a compensar."
+        checar(False, explicacao, regra="atraso registrado no envio")
+
+    # 10. Acima de 25%, ou sem atraso no sistema com percentual pedido: NÃO emite. Abre aprovação humana
+    #     (POST /approvals) e lê a decisão do analista (GET /approvals/{id}): aprovado emite, recusado não.
     if not atraso_confirmado or percentual_aprovado > LIMITE_NOTIFICA:
-        motivo_humano = ("sem atraso confirmado na logística" if not atraso_confirmado
-                         else f"percentual de {percentual_aprovado:.0f}% acima de 25%")
+        motivo_humano = ("não há atraso registrado na entrega" if not atraso_confirmado
+                         else f"o percentual de {_pct(percentual_aprovado)} passa do limite de 25%")
         checar(True, "", regra=f"aprovação humana: {motivo_humano}")
-        chave = str(uuid.uuid5(uuid.NAMESPACE_URL, f"grupo-02:aprovacao:{pedido['id']}"))
         aprovacao = quantum_client.criar_aprovacao(
-            pedido["id"], valor, f"Cupom {percentual_aprovado:.0f}% ({motivo}): {motivo_humano}", chave)
+            pedido["id"], valor,
+            f"Cupom de {_pct(percentual_aprovado)} ({_reais(valor)}) para o pedido {pedido['id']}: {motivo_humano}",
+            _chave("approval", pedido["id"]))
+        approval_id = aprovacao.get("approval_id")
+        # A mesma chave devolve o registro da primeira vez; a decisão atual vem do GET.
+        situacao = quantum_client.consultar_aprovacao(approval_id) if approval_id else aprovacao
+        checar(situacao.get("status") != "rejected",
+               f"O analista recusou a solicitação {approval_id}. Nenhum cupom foi emitido.", regra="decisão do analista")
+        if situacao.get("status") == "approved":
+            checar(True, "", regra=f"analista aprovou {approval_id}")
+            valor_ok = float(situacao.get("amount") or valor)
+            pct_ok = round(valor_ok / total * 100, 1) if total else percentual_aprovado
+            cupom = _emitir(pedido, cliente, motivo, pct_ok, valor_ok, notificar=False, approval_id=approval_id)
+            return {
+                "cupom": cupom,
+                "requer_aprovacao": False,
+                "status": "aprovado",
+                "approval_id": approval_id,
+                "mensagem": (f"O analista aprovou a solicitação {approval_id}. Cupom {cupom['codigo']} de "
+                             f"{_pct(pct_ok)} ({_reais(valor_ok)}) emitido, válido até "
+                             f"{_data_br(cupom['valido_ate'])}."),
+            }
         return {
             "requer_aprovacao": True,
-            "approval_id": aprovacao.get("approval_id"),
+            "approval_id": approval_id,
             "status": "aguardando_aprovacao",
             "motivo": motivo_humano,
             "percentual_pedido": percentual_aprovado,
-            "mensagem": "Nenhum cupom foi emitido. Um analista vai decidir em até 10 minutos.",
+            "mensagem": (f"Nenhum cupom foi emitido: {motivo_humano}. A solicitação {approval_id} está com um "
+                         "analista, que decide em até 10 minutos. Para saber a decisão, o cliente pode perguntar "
+                         "de novo pelo pedido."),
         }
 
-    checar(True, "", regra=f"atraso confirmado: {dias} dia(s) útil(eis), {percentual_aprovado:.0f}%")
-    notificar = percentual_aprovado > LIMITE_EMITE  # 10% a 25%: emite e notifica o analista
-    validade_dias = 30
-
-    cupom = {
-        "codigo": f"QTM-{secrets.token_hex(3).upper()}",
-        "order_id": pedido["id"],
-        "customer_id": cliente["id"],
-        "percentual": percentual_aprovado,
-        "motivo": motivo,
-        "valido_ate": (date.today() + timedelta(days=validade_dias)).isoformat(),
-        "criado_em": date.today().isoformat(),
-        "valor_estimado": valor,
-        "analista_notificado": notificar,
+    # 11. Atraso confirmado: até 10% emite; de 10% a 25% emite e fica registrado para o analista revisar.
+    checar(True, "", regra=f"atraso confirmado: {_dias_texto(dias)}, {_pct(percentual_aprovado)}")
+    notificar = percentual_aprovado > LIMITE_EMITE  # 10% a 25%: emite e fica registrado para o analista revisar
+    cupom = _emitir(pedido, cliente, motivo, percentual_aprovado, valor, notificar)
+    mensagem = (f"Cupom {cupom['codigo']} de {_pct(percentual_aprovado)} ({_reais(valor)}) emitido pelo atraso de "
+                f"{_dias_texto(dias)}, válido até {_data_br(cupom['valido_ate'])}.")
+    if notificar:
+        mensagem += " Por passar de 10%, um analista revisa a compensação depois."
+    return {
+        "cupom": cupom,
+        "requer_aprovacao": False,
+        "status": "emitido_notificado" if notificar else "emitido",
+        "mensagem": mensagem,
     }
-    _gravar_cupom(cupom)
-    return {"cupom": cupom, "requer_aprovacao": False}
 
 
 # ================================================================ definições para o LLM
@@ -348,14 +513,19 @@ FERRAMENTAS = [
         "descricao": (
             "Emite um cupom de desconto para um pedido, como compensação a um problema relatado pelo cliente. "
             "As regras de elegibilidade são aplicadas pela própria ferramenta: se ela recusar, explique o motivo "
-            "ao cliente e não tente de novo com outros valores."
+            "ao cliente e não tente de novo com outros valores. Acima de 25%, ou sem atraso com percentual pedido, abre "
+            "aprovação humana; sem atraso e sem percentual, não há cupom; "
+            "chamada de novo para o mesmo pedido, lê a decisão do analista. Extravio abre caso de suporte."
         ),
         "parametros": {
             "type": "object",
             "properties": {
                 "order_id": {"type": "string", "description": "Número do pedido, formato ORD-AAAA-NNNNN."},
                 "email": {"type": "string", "description": "E-mail do comprador."},
-                "motivo": {"type": "string", "description": "O problema relatado, em poucas palavras."},
+                "motivo": {"type": "string", "description": (
+                    "O problema relatado (atraso na entrega, avaria ou item faltando), em poucas palavras. "
+                    "Se o cliente só pergunta pela decisão de um pedido de cupom e não diz o problema, use "
+                    "\"atraso na entrega\": a ferramenta confere o atraso no sistema e não confia no motivo.")},
                 "percentual": {"type": "number", "description": "Percentual de desconto pedido (0 a 100)."},
             },
             "required": ["order_id", "email", "motivo", "percentual"],

@@ -9,3 +9,6 @@ __pycache__/
 node_modules/
 dist/
 .DS_Store
+
+# [Grupo 02] Cupons emitidos pelo backend local (data/cupons.json): estado da execução, não do código
+backend/data/
