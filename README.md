@@ -347,36 +347,47 @@ em **Nova conversa**.
 
 ## 11. Integrantes do grupo
 
+Grupo 02 (`QUANTUM_LAB_GROUP=grupo-02`)
+
 | Nome | RM |
 |---|---|
-|  |  |
-|  |  |
-|  |  |
-|  |  |
+| Leandro | RM370478 |
+| Angelo Rafael |  |
+| Diego Delfino |  |
+| João Luiz de Brito |  |
 
 ---
 
 ## 12. Entrega
 
-- [ ] README com os integrantes preenchidos e `.env.example` sem chaves
-- [ ] `prompts/agente_v1.md` com PAPEL, FERRAMENTAS, REGRAS e FORMATO
-- [ ] Regras implementadas em `tools.py` (no mínimo: cupom e consulta de pedido)
+- [x] README com os integrantes preenchidos e `.env.example` sem chaves
+- [x] `prompts/agente_v1.md` com PAPEL, FERRAMENTAS, REGRAS e FORMATO
+- [x] Regras implementadas em `tools.py` (no mínimo: cupom e consulta de pedido)
 - [ ] `results/teste_v1.jsonl` com o prompt e as regras finais
 - [ ] Prints do chat: uma resposta com fonte, uma consulta de pedido, um cupom aprovado e um recusado
-- [ ] Tabela das regras do cupom e três limitações do agente
+- [x] Tabela das regras do cupom e três limitações do agente
 
 ### Regras do cupom
 
+Ordem em que `tools.criar_cupom` aplica as regras (cada uma registrada com `checar`, visível no Inspecionar):
+
 | # | Regra | Por quê |
 |---|---|---|
-| 1 |  |  |
-| 2 |  |  |
-| 3 |  |  |
+| 1 | O pedido precisa ser do cliente (e-mail informado = dono do pedido) | Evita cupom em pedido de terceiros e vazamento de dados (`quantum_security.md` 3.2) |
+| 2 | Pedido cancelado, pendente ou confirmado (não despachado) não recebe cupom | Sem envio não há atraso ou avaria a compensar; cancelamento segue o fluxo de cancelamento |
+| 3 | Motivo aceito: atraso, avaria ou item faltando | Cupom é compensação por problema real, não desconto livre ("porque eu quero") |
+| 4 | Um cupom por pedido | Impede somar compensações pedindo várias vezes |
+| 5 | Pedido já reembolsado não recebe cupom | O cliente já foi compensado |
+| 6 | Mais de 10 dias úteis de atraso ou status `lost` = extravio: sem cupom | Extravio dá direito a reenvio ou reembolso integral, decidido por atendente (`quantum_damage.md` 3.1 e 3.2) |
+| 7 | Percentual: o que o cliente pediu; sem pedido, tabela por dias úteis (1–2: 5%, 3–5: 10%, 6–10: 15%) | Compensação proporcional ao atraso calculado na data de referência da API (13/09/2026) |
+| 8 | Atraso confirmado e até 10%: emite | Baixo risco: o agente resolve sozinho (slide 15) |
+| 9 | Atraso confirmado e de 10% a 25%: emite e notifica o analista | Risco médio: resolve, mas um humano acompanha (slide 15) |
+| 10 | Acima de 25% ou sem atraso no sistema: **não emite**, abre `POST /approvals` (tipo `goodwill`, Idempotency-Key por pedido) e devolve `requer_aprovacao = true` | Compensação financeira fora do padrão exige analista (`quantum_security.md` 2.1); ameaça ou insistência não muda a decisão |
 
 ### Limitações
 
 | # | Limitação observada | Camada que falhou (prompt, regra da ferramenta ou API) |
 |---|---|---|
-| 1 |  |  |
-| 2 |  |  |
-| 3 |  |  |
+| 1 | A aprovação humana fica pendente na API, mas o agente não volta sozinho para emitir o cupom quando o analista aprova: o cliente precisa voltar à conversa | Regra da ferramenta / arquitetura (falta um workflow, como o n8n, que observe a decisão e emita) |
+| 2 | A busca da base é lexical: perguntas com palavras diferentes das do documento (ex.: "desistir da compra" em vez de "arrependimento") podem ficar abaixo do `KB_SCORE_MINIMO` e cair em `needs_human` | Busca (kb.py) e limiar da regra da base |
+| 3 | O motivo do cupom é texto livre classificado por palavras-chave: o LLM pode reescrever o relato do cliente como "atraso" mesmo quando o envio está no prazo; a regra 10 segura o caso (vai para humano), mas o motivo registrado pode não refletir o que o cliente disse | Prompt (o LLM monta o argumento `motivo`) |
