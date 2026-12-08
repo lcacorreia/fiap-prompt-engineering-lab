@@ -10,6 +10,7 @@ Coleções cobertas:
   refunds     -> consultar_reembolso, criar_reembolso
   kb          -> info_kb, documentos_kb, chunks_kb, secao_kb
   extras      -> buscar_produtos, listar_promocoes, checar_devolucao
+  grupo 02    -> criar_aprovacao, consultar_aprovacao, criar_caso_suporte, registrar_interacao
 
 Erros:
   NaoEncontrado (LookupError) -> a API respondeu 404; a mensagem traz o "detail" da API
@@ -199,6 +200,27 @@ def criar_aprovacao(order_id: str, valor: float, motivo: str, chave: str) -> dic
     corpo = {"type": "goodwill", "reference_id": order_id, "reason": motivo,
              "requested_by": "ai-agent", "amount": valor}
     return _post("/approvals", corpo, {"Idempotency-Key": chave})
+
+
+def consultar_aprovacao(approval_id: str) -> dict:
+    """[Grupo 02] Situação atual de uma aprovação: status (pending, approved, rejected), amount, comment."""
+    return _get(f"/approvals/{approval_id}")
+
+
+def criar_caso_suporte(customer_id: str, resumo: str, descricao: str, chave: str) -> dict:
+    """[Grupo 02] Abre um caso de suporte de entrega (extravio). Devolve case_id, status e protocol.
+
+    Escreve na API. A chave de idempotência evita dois casos para o mesmo pedido.
+    """
+    corpo = {"customer_id": customer_id, "category": "delivery", "summary": resumo, "description": descricao}
+    return _post("/support/cases", corpo, {"Idempotency-Key": chave})
+
+
+def registrar_interacao(customer_id: str, mensagem: str, resposta: str) -> dict:
+    """[Grupo 02] Auditoria: grava em POST /interactions o pedido do cliente e o que o agente fez."""
+    corpo = {"customer_id": customer_id, "channel": "chat", "source": "ai-agent",
+             "message": mensagem[:500], "response": resposta[:1000]}
+    return _post("/interactions", corpo)
 
 
 # ---------------------------------------------------------------- knowledge base
