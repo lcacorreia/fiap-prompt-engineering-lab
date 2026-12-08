@@ -97,10 +97,13 @@ def _get(caminho: str, **params):
     return _tratar(resp)
 
 
-def _post(caminho: str, corpo: dict):
+def _post(caminho: str, corpo: dict, extras: dict | None = None):
     try:
         resp = httpx.post(
-            f"{config.QUANTUM_API_URL}{caminho}", json=corpo, headers=_cabecalhos(), timeout=TIMEOUT_S
+            f"{config.QUANTUM_API_URL}{caminho}",
+            json=corpo,
+            headers={**_cabecalhos(), **(extras or {})},
+            timeout=TIMEOUT_S,
         )
     except httpx.HTTPError:
         anotar("POST", caminho, "sem resposta")
@@ -186,6 +189,16 @@ def criar_reembolso(order_id: str, valor: float, motivo: str, approval_id: str |
     """
     corpo = {"order_id": order_id, "amount": valor, "reason": motivo, "approval_id": approval_id}
     return _post("/refunds", corpo)
+
+
+def criar_aprovacao(order_id: str, valor: float, motivo: str, chave: str) -> dict:
+    """[Grupo 02] Abre um pedido de aprovação humana (status pending). Devolve approval_id e status.
+
+    Escreve na API. A chave de idempotência (UUID) evita aprovação duplicada para o mesmo pedido.
+    """
+    corpo = {"type": "goodwill", "reference_id": order_id, "reason": motivo,
+             "requested_by": "ai-agent", "amount": valor}
+    return _post("/approvals", corpo, {"Idempotency-Key": chave})
 
 
 # ---------------------------------------------------------------- knowledge base

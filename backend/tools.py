@@ -29,6 +29,7 @@ Teste no terminal (sem LLM):
 import json
 import secrets
 import sys
+import uuid
 from datetime import date, timedelta
 
 import httpx
@@ -36,6 +37,7 @@ import httpx
 import config
 import kb
 import quantum_client
+from rastreio import checar
 
 
 class RegraNegada(Exception):
@@ -48,13 +50,11 @@ class RegraNegada(Exception):
 def buscar_base_conhecimento(pergunta: str) -> dict:
     trechos = kb.buscar(pergunta, k=4)
 
-    # TODO [Aula 06] REGRAS da base de conhecimento. Apague o raise quando escrever a regra.
-    # Quais trechos valem como evidência? Sem regra, passariam todos, até os que não têm nada a ver.
-    # Ideias: descartar score < config.KB_SCORE_MINIMO (calibre o limiar com `python kb.py "pergunta"`),
-    # limitar a quantidade, preferir a versão vigente. Se nada sobrar, devolva a lista vazia:
-    # o prompt deve mandar o agente encaminhar para um humano (needs_human = true).
-    raise NotImplementedError("Aula 06: escreva as regras da base em tools.buscar_base_conhecimento")
-    aceitos = trechos  # troque pela regra
+    # [Grupo 02] REGRAS da base de conhecimento
+    # 1. Só vale como evidência o trecho com score >= KB_SCORE_MINIMO (calibrado com python kb.py).
+    # 2. No máximo 3 trechos, do maior para o menor score.
+    # 3. Sem trecho aprovado, a lista volta vazia e o prompt manda needs_human = true.
+    aceitos = [t for t in trechos if t["score"] >= config.KB_SCORE_MINIMO][:3]
 
     return {
         "trechos": [
@@ -81,12 +81,20 @@ def consultar_cliente(email: str) -> dict:
     cliente = _cliente_por_email(email)
     contexto = quantum_client.contexto_cliente(cliente["id"])
 
-    # TODO [Aula 06] REGRAS de dados do cliente. Apague o raise quando escrever a regra.
-    # O que o agente pode devolver sobre o cliente? Sem regra, iria tudo, inclusive lifetime_value.
-    # Ideias: devolver só nome, segmento e nível de fidelidade; nunca expor dados de outro cliente.
-    raise NotImplementedError("Aula 06: escreva as regras do cliente em tools.consultar_cliente")
-
-    return {"cliente": cliente, "contexto": contexto}
+    # [Grupo 02] REGRAS de dados do cliente: só o necessário para o atendimento.
+    # Nunca sai lifetime_value, e-mail completo, cidade ou dados de outro cliente.
+    return {
+        "cliente": {
+            "id": cliente["id"],
+            "nome": cliente.get("name"),
+            "segmento": cliente.get("segment"),
+            "fidelidade": cliente.get("loyalty_tier"),
+        },
+        "contexto": {
+            "pedidos_em_aberto": contexto.get("open_orders"),
+            "casos_de_suporte_abertos": contexto.get("open_support_cases"),
+        },
+    }
 
 
 # ================================================================ orders
@@ -102,14 +110,64 @@ def consultar_pedido(order_id: str, email: str | None = None) -> dict:
         d for d in quantum_client.devolucoes_do_cliente(pedido["customer_id"]) if d["order_id"] == pedido["id"]
     ]
 
-    # TODO [Aula 06] REGRAS da consulta de pedido. Apague o raise quando escrever a regra.
-    # Qualquer pessoa que souber o número do pedido vê os dados dele? Sem regra, sim.
-    # Ideias: exigir o e-mail do comprador e conferir com quantum_client.consultar_cliente(
-    # pedido["customer_id"])["email"]; sem e-mail ou com e-mail diferente -> raise RegraNegada(...).
-    # Decida também o que sai: itens e valores? endereço de rastreio? eventos do envio?
-    raise NotImplementedError("Aula 06: escreva as regras do pedido em tools.consultar_pedido")
+    # [Grupo 02] REGRAS da consulta de pedido
+    # 1. Sem o e-mail do comprador, não mostra o pedido (dados só para o titular, quantum_security.md 3.2).
+    # 2. O e-mail precisa ser o do dono do pedido.
+    # 3. Sai só o necessário: status, itens, total, envio (status, transportadora, previsão, rastreio)
+    #    e o atraso em dias úteis calculado na data de referência da API.
+    checar(bool(email and email.strip()), "Para mostrar o pedido, preciso do e-mail usado na compra.",
+           regra="e-mail informado")
+    dono = quantum_client.consultar_cliente(pedido["customer_id"])
+    checar(dono.get("email", "").lower() == email.strip().lower(),
+           "Este pedido não pertence ao e-mail informado.", regra="dono do pedido")
 
-    return {"pedido": pedido, "envio": envio, "devolucoes": devolucoes}
+    return {
+        "pedido": {k: pedido.get(k) for k in ("id", "status", "created_at", "total", "currency", "items")},
+        "envio": _resumo_envio(envio),
+        "devolucoes": [{k: d.get(k) for k in ("return_id", "status", "sku", "protocol")} for d in devolucoes],
+    }
+
+
+# ================================================================ atraso (grupo 02)
+
+DATA_REFERENCIA = date(2026, 9, 13)  # a API Quantum usa esta data fixa como "hoje"
+LIMITE_EMITE = 10.0       # até 10% com atraso confirmado: emite
+LIMITE_NOTIFICA = 25.0    # de 10% a 25% com atraso confirmado: emite e notifica o analista
+LIMITE_EXTRAVIO = 10      # mais de 10 dias úteis de atraso = extravio (quantum_damage.md 3.2)
+
+
+def _dias_uteis(inicio: date, fim: date) -> int:
+    d, n = inicio, 0
+    while d < fim:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
+def _atraso(envio: dict | None) -> int:
+    """Dias úteis entre a previsão de entrega e a data de referência (0 se entregue ou sem envio)."""
+    if not envio or envio.get("status") == "delivered" or not envio.get("estimated_delivery"):
+        return 0
+    return _dias_uteis(date.fromisoformat(str(envio["estimated_delivery"])[:10]), DATA_REFERENCIA)
+
+
+def _resumo_envio(envio: dict | None) -> dict | None:
+    if not envio:
+        return None
+    resumo = {k: envio.get(k) for k in ("status", "carrier", "tracking_code", "estimated_delivery", "last_update")}
+    resumo["dias_uteis_de_atraso"] = _atraso(envio)
+    return resumo
+
+
+def _percentual_tabela(dias: int) -> float:
+    if dias <= 0:
+        return 0.0
+    if dias <= 2:
+        return 5.0
+    if dias <= 5:
+        return 10.0
+    return 15.0
 
 
 # ================================================================ refunds
@@ -144,18 +202,60 @@ def criar_cupom(order_id: str, email: str, motivo: str, percentual: float) -> di
     devolucoes = quantum_client.devolucoes_do_cliente(cliente["id"])  # status "refunded" = já reembolsado
     anteriores = cupons_emitidos(pedido["id"])  # cupons que o agente já deu para este pedido
 
-    # TODO [Aula 06] REGRAS do cupom de desconto. Apague o raise quando escrever a regra.
-    # Escreva as condições e barre com raise RegraNegada("motivo que o cliente vai ouvir"). Pense em:
-    #   - o pedido é mesmo do cliente? (pedido["customer_id"] == cliente["id"])
-    #   - status do pedido: faz sentido dar cupom para pedido cancelado? e para pedido ainda "processing"?
-    #   - motivo aceito: atraso, avaria, item faltando... e "porque eu quero"?
-    #   - teto do percentual, que pode variar com cliente["segment"] / cliente["loyalty_tier"];
-    #   - já existe cupom para este pedido (anteriores)? o pedido já foi reembolsado (devolucoes)?
-    #   - acima de certo valor, a decisão é de um humano (quantum_security.md · 2.1).
-    # No fim, defina quanto de desconto vale e por quantos dias:
-    #   percentual_aprovado = ...
-    #   validade_dias = ...
-    raise NotImplementedError("Aula 06: escreva as regras do cupom em tools.criar_cupom")
+    # [Grupo 02] REGRAS do cupom de desconto (policy matrix do grupo, slide 15)
+    try:
+        envio = quantum_client.consultar_envio(pedido["id"])
+    except quantum_client.NaoEncontrado:
+        envio = None
+
+    # 1. O pedido é do cliente que pediu o cupom.
+    checar(pedido["customer_id"] == cliente["id"], "Este pedido não pertence ao e-mail informado.",
+           regra="dono do pedido")
+    # 2. Só há compensação para pedido já despachado e não cancelado.
+    checar(pedido["status"] not in ("cancelled", "pending", "confirmed"),
+           "Pedido cancelado ou ainda não despachado não recebe cupom de compensação.", regra="status do pedido")
+    # 3. Motivo precisa ser um problema real na entrega.
+    motivo_ok = any(m in motivo.lower() for m in ("atras", "demor", "avari", "quebr", "danific", "faltan", "extravi"))
+    checar(motivo_ok, "Cupom de compensação só vale para atraso, avaria ou item faltando.", regra="motivo aceito")
+    # 4. Um cupom por pedido.
+    checar(not anteriores, "Este pedido já recebeu um cupom de compensação.", regra="um cupom por pedido")
+    # 5. Pedido já reembolsado não recebe cupom.
+    reembolsado = any(d["order_id"] == pedido["id"] and d.get("status") == "refunded" for d in devolucoes)
+    checar(not reembolsado, "Este pedido já foi reembolsado.", regra="não reembolsado")
+    # 6. Percentual válido.
+    checar(0 <= float(percentual) <= 100, "Percentual inválido.", regra="percentual entre 0 e 100")
+    # 7. Extravio (lost ou mais de 10 dias úteis) não vira cupom: vira caso de suporte (reenvio ou reembolso).
+    dias = _atraso(envio)
+    extravio = bool(envio) and (envio.get("status") == "lost" or dias > LIMITE_EXTRAVIO)
+    checar(not extravio, "O pedido foi tratado como extravio: o caminho é reenvio ou reembolso integral, "
+           "por um atendente (quantum_damage.md 3.1).", regra="não é extravio")
+
+    # 8. Percentual: o que o cliente pediu; sem pedido, a tabela por dias úteis de atraso.
+    atraso_confirmado = dias >= 1 or (envio or {}).get("status") == "delayed"
+    pedido_pct = float(percentual or 0)
+    percentual_aprovado = pedido_pct if pedido_pct > 0 else (_percentual_tabela(dias) or (5.0 if atraso_confirmado else 0.0))
+    valor = round(float(pedido.get("total") or 0) * percentual_aprovado / 100, 2)
+
+    # 9. Acima de 25% ou sem atraso no sistema: NÃO emite. Abre aprovação humana (POST /approvals).
+    if not atraso_confirmado or percentual_aprovado > LIMITE_NOTIFICA:
+        motivo_humano = ("sem atraso confirmado na logística" if not atraso_confirmado
+                         else f"percentual de {percentual_aprovado:.0f}% acima de 25%")
+        checar(True, "", regra=f"aprovação humana: {motivo_humano}")
+        chave = str(uuid.uuid5(uuid.NAMESPACE_URL, f"grupo-02:aprovacao:{pedido['id']}"))
+        aprovacao = quantum_client.criar_aprovacao(
+            pedido["id"], valor, f"Cupom {percentual_aprovado:.0f}% ({motivo}): {motivo_humano}", chave)
+        return {
+            "requer_aprovacao": True,
+            "approval_id": aprovacao.get("approval_id"),
+            "status": "aguardando_aprovacao",
+            "motivo": motivo_humano,
+            "percentual_pedido": percentual_aprovado,
+            "mensagem": "Nenhum cupom foi emitido. Um analista vai decidir em até 10 minutos.",
+        }
+
+    checar(True, "", regra=f"atraso confirmado: {dias} dia(s) útil(eis), {percentual_aprovado:.0f}%")
+    notificar = percentual_aprovado > LIMITE_EMITE  # 10% a 25%: emite e notifica o analista
+    validade_dias = 30
 
     cupom = {
         "codigo": f"QTM-{secrets.token_hex(3).upper()}",
@@ -165,9 +265,11 @@ def criar_cupom(order_id: str, email: str, motivo: str, percentual: float) -> di
         "motivo": motivo,
         "valido_ate": (date.today() + timedelta(days=validade_dias)).isoformat(),
         "criado_em": date.today().isoformat(),
+        "valor_estimado": valor,
+        "analista_notificado": notificar,
     }
     _gravar_cupom(cupom)
-    return {"cupom": cupom}
+    return {"cupom": cupom, "requer_aprovacao": False}
 
 
 # ================================================================ definições para o LLM
